@@ -7,7 +7,7 @@ This project provides a stereo vision-based depth mapping and obstacle detection
 - Depth map generation from stereo camera images
 - Obstacle detection with configurable distance thresholds
 - Navigation decision-making (left turn, right turn, stop, or continue)
-- Fast, accurate matching: SGBM at half resolution by default (2.4-3.8x faster than the original
+- Fast, accurate matching: SGBM at half resolution by default (3-4.3x faster than the original
   full-resolution StereoBM, ~5x fewer edge pixels misread as obstacle); StereoBM still selectable
 - Vectorized (NumPy) obstacle detection with a small-blob noise filter
 - Live camera mode with decision smoothing (stops immediately, steadies turns)
@@ -98,9 +98,12 @@ number to be several times higher there; the relative gain is likely similar but
 
 | Pipeline | 4 threads | 1 thread |
 |---|---|---|
-| Before: StereoBM full-res + StereoVision rectify + colour map every frame | 13.6 ms | 28.6 ms |
-| Now `--matcher bm --scale 1` (same matcher, new pipeline) | 13.5 ms | 22.0 ms |
-| **Now default: SGBM at half resolution** | **5.6 ms** | **7.5 ms** |
+| Before: StereoBM full-res + StereoVision rectify + colour map every frame | 13.9 ms | 29.4 ms |
+| Now `--matcher bm --scale 1` (same matcher, new pipeline) | 14.2 ms | 22.8 ms |
+| **Now default: SGBM at half resolution** | **4.7 ms** | **6.8 ms** |
+
+Where a default frame's time goes now (1 thread): SGBM matching ~2/3, rectification ~5%,
+detection ~7%, the rest (colour conversion, resizing, padding, decision) ~20%.
 
 Accuracy against ground truth: synthetic scenes with a close object over a background, half of
 them "hard" (low-texture band, weak-texture object, 12% exposure mismatch between the cameras,
@@ -122,13 +125,20 @@ Where the speed comes from:
 
 - **Half-resolution matching** (`--scale 0.5`): ~4x fewer pixels and half the disparity range; the
   result is upsampled back to 640x480, so detection, thresholds and the distance model are unchanged.
-  Distances come in slightly coarser steps (a fitted model's residuals were 0.8 cm vs 0.2 cm full-res).
+  Distances come in slightly coarser steps (a fitted model's residuals were ~1 cm vs 0.2 cm full-res).
+- **Rectify straight to half resolution**: the source is area-downsampled and remapped with
+  half-resolution maps (1.2 ms -> 0.4 ms per frame on 1 thread) instead of rectifying full size and
+  shrinking; distances agree within 0.4 px of disparity.
+- **Detection on the ROI's bounding box** instead of the whole frame: identical results, ~2x less work.
 - **Row cropping**: without a preview only the rows the detector scans (+32 rows margin) are rectified
   and matched. StereoBM gives bit-identical results; SGBM differs on ~1% of edge pixels with no
   accuracy loss, never in the decision.
 - **Lazy colour map**: the JET visualisation is built only when something displays/saves it.
 - **Fixed-point rectification maps** loaded once; bilinear instead of nearest-neighbour sampling
   (smoother edges for sub-pixel matching; not measurable on the synthetic rig).
+- Measured and **rejected**: starting the disparity search above the background (e.g. at 32 px) to
+  skip far-away work. 27% faster, but background below the search range gets mismatched into it:
+  ~1000 false obstacle pixels per scene and only 3/10 correct decisions.
 - **Live mode** reads the camera in a background thread and always processes the newest frame,
   so a slow frame never makes the robot react to old images (it waits up to 10 s for a slow
   camera's first frame, 2 s for later ones).
@@ -258,10 +268,10 @@ navigation then uses automatically (the CLI logs "Using fitted distance model ..
 test run:
 
 ```
-    35.0 cm  disparity  1360.0  residual -0.1 cm
+    35.0 cm  disparity  1358.0  residual -0.1 cm
     ...
-    90.0 cm  disparity   516.0  residual -0.8 cm
-Fitted DistanceModel(disparity_scale=48243.6, disparity_offset=-15.5) from 8 samples (35-90 cm); max |residual| 0.8 cm
+    90.0 cm  disparity   516.0  residual -1.1 cm
+Fitted DistanceModel(disparity_scale=48032.0, disparity_offset=-11.0) from 8 samples (35-90 cm); max |residual| 1.1 cm
 ```
 
 - **Residuals** = real distance minus the distance the model predicts from each photo. On a real

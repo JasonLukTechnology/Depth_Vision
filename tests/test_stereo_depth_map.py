@@ -291,9 +291,7 @@ class TestLiveMode(unittest.TestCase):
         camera = MagicMock()
         camera.isOpened.return_value = True
         camera.read.side_effect = [(True, frame)] * 3 + [(False, None)]
-        identity = MagicMock()
-        identity.rectify.side_effect = lambda left, right, rows=None: (
-            (left, right) if rows is None else (left[rows[0]:rows[1]], right[rows[0]:rows[1]]))
+        identity = IdentityRectifier()
         decisions = []
         with patch.object(sdm.cv2, "VideoCapture", return_value=camera), \
                 patch.object(sdm, "load_rectifier", return_value=identity), \
@@ -364,10 +362,13 @@ def synthetic_pair(near_px=80, far_px=20, seed=1):
 
 
 class IdentityRectifier:
-    """Stand-in for an already-rectified camera (supports the rows band like Rectifier)."""
-    def rectify(self, left, right, rows=None):
-        start, stop = rows or (0, None)
-        return left[start:stop], right[start:stop]
+    """Stand-in for an already-rectified camera (supports rows and factor like Rectifier)."""
+    def rectify(self, left, right, rows=None, factor=1):
+        start, stop = rows or (0, left.shape[0])
+        if factor > 1:
+            size = (left.shape[1] // factor, left.shape[0] // factor)
+            left, right = (cv2.resize(i, size, interpolation=cv2.INTER_AREA) for i in (left, right))
+        return left[start // factor:stop // factor], right[start // factor:stop // factor]
 
 
 class TestEngineAndSpeedups(unittest.TestCase):
@@ -427,9 +428,37 @@ class TestEngineAndSpeedups(unittest.TestCase):
             np.testing.assert_array_equal(left, image)
             band, _ = rect.rectify(image, image, rows=(100, 200))
             np.testing.assert_array_equal(band, image[100:200])
+            # factor=2: identity maps give exactly the area-downsampled image (and its row band)
+            half = cv2.resize(image, (320, 240), interpolation=cv2.INTER_AREA)
+            small, _ = rect.rectify(image, image, factor=2)
+            self.assertLessEqual(int(np.abs(small.astype(int) - half).max()), 1)
+            small_band, _ = rect.rectify(image, image, rows=(100, 200), factor=2)
+            np.testing.assert_array_equal(small_band, small[50:100])
             with self.assertRaises(FileNotFoundError) as ctx:
                 Rectifier(Path(tmp) / "missing")
             self.assertIn("calibrate", str(ctx.exception))
+
+    def test_cropped_detection_equals_full_frame(self):
+        """Detection on the ROI bounding box returns the same points, order and values."""
+        rng = np.random.default_rng(5)
+        disparity = rng.integers(-16, 1400, (IMG_HEIGHT, 640)).astype(np.int16)
+        disparity[200:300, 300:400] = 1300   # one solid blob
+        for downward, distance, blob in ((False, 30, 0), (True, 40, 0), (False, 30, 50)):
+            limit = cm_to_disparity(distance, downward)
+            y_min = detection_rows(downward)[0]
+            full = remove_small_blobs(sdm.detection_roi(disparity.shape, y_min) & (disparity >= limit), blob)
+            ys, xs = np.nonzero(full)
+            got = create_block_map(disparity, distance, downward, min_blob_area=blob)
+            np.testing.assert_array_equal(got[0], xs)
+            np.testing.assert_array_equal(got[1], ys)
+            np.testing.assert_array_equal(got[2], disparity[ys, xs])
+
+    def test_engine_prescaled_input(self):
+        """prescaled=True skips the internal downsample but gives full-size, doubled output."""
+        left, right = synthetic_pair(near_px=40, far_px=40)
+        engine = DisparityEngine()
+        small = [cv2.resize(i, (320, 240), interpolation=cv2.INTER_AREA) for i in (left, right)]
+        np.testing.assert_array_equal(engine.compute(*small, prescaled=True), engine.compute(left, right))
 
     def test_colour_map_is_lazy(self):
         """disparity_color is only computed when accessed."""

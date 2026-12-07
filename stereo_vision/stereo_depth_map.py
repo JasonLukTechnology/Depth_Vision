@@ -12,12 +12,13 @@ examples/obstacle_detection.py can run it once and reuse the intermediate result
 
 Speed/quality design (measured on synthetic scenes with ground truth, see README "Performance"):
   * DisparityEngine defaults to SGBM (3-way) at HALF resolution: ~5x fewer edge/false-near
-    pixels than full-res StereoBM and 2.4-3.8x faster end to end. Results are upsampled to 640x480 raw
+    pixels than full-res StereoBM and 3-4.3x faster end to end. Results are upsampled to 640x480 raw
     disparity, so detection, thresholds and the distance model don't care which engine ran.
   * Only the image rows the detector scans are rectified and matched (when no full-frame
     visualisation is needed), and the colour map is only built if something displays it.
   * Rectification uses fixed-point remap maps loaded straight from the calibration .npy files,
-    so StereoVision is only needed for the calibration step, not on the robot.
+    so StereoVision is only needed for the calibration step, not on the robot; it rectifies
+    straight to the matching resolution, and detection works on the ROI's bounding box only.
   * Live mode reads the camera in a background thread and always processes the newest frame.
 
 `compute_depth_from_frame` bundles the first three steps (`compute_depth` does the same
@@ -290,6 +291,12 @@ class DisparityEngine:
     matcher or scale, so everything downstream (detection, thresholds, DistanceModel) is shared.
     At scale 0.5 the images are area-downsampled, matched, and the result is upsampled
     (nearest) with values doubled (a 10 px shift at half size is 20 px at full size).
+    Pass prescaled=True when the pair is already at the matching resolution (the Rectifier can
+    rectify straight to it, which is ~3x cheaper than rectifying full size and shrinking).
+
+    min_disparity / num_disparities are given in full-resolution pixels and scaled here.
+    (Raising min_disparity to skip far-away disparities was measured and rejected: background
+    below the search range gets mismatched into it -> false obstacles and wrong decisions.)
     """
 
     def __init__(self, matcher=DEFAULT_MATCHER, scale=DEFAULT_SCALE, params=None):
@@ -301,8 +308,10 @@ class DisparityEngine:
         self.factor = int(round(1 / self.scale))        # 1 or 2
         self.params = {**MATCHER_PARAMS[matcher], **(params or {})}
 
-        # num_disparities is given in full-resolution pixels; the matcher sees the scaled range
-        scaled = {**self.params, 'num_disparities': self.params['num_disparities'] // self.factor}
+        # Disparity range is given in full-resolution pixels; the matcher sees the scaled range
+        scaled = {**self.params,
+                  'min_disparity': self.params['min_disparity'] // self.factor,
+                  'num_disparities': self.params['num_disparities'] // self.factor}
         init = init_stereo_bm if matcher == 'bm' else init_stereo_sgbm
         self._matcher = init(scaled)
         self.max_disparity = max_raw_disparity(self._matcher) * self.factor
@@ -310,13 +319,21 @@ class DisparityEngine:
     def __repr__(self):
         return f"DisparityEngine(matcher={self.matcher!r}, scale={self.scale})"
 
-    def compute(self, left_gray, right_gray):
-        """Rectified grayscale pair -> full-resolution raw disparity (int16, x16, < 0 invalid)."""
+    def compute(self, left_gray, right_gray, prescaled=False):
+        """
+        Rectified grayscale pair -> full-resolution raw disparity (int16, x16, < 0 invalid).
+
+        prescaled=True: the pair is already at the matching resolution (full size / factor).
+        """
         if self.factor == 1:
             return self._matcher.compute(left_gray, right_gray)
         height, width = left_gray.shape
-        small = [cv2.resize(img, (width // self.factor, height // self.factor),
-                            interpolation=cv2.INTER_AREA) for img in (left_gray, right_gray)]
+        if prescaled:
+            small = (left_gray, right_gray)
+            height, width = height * self.factor, width * self.factor
+        else:
+            small = [cv2.resize(img, (width // self.factor, height // self.factor),
+                                interpolation=cv2.INTER_AREA) for img in (left_gray, right_gray)]
         disparity = self._matcher.compute(*small)
         disparity = cv2.resize(disparity, (width, height), interpolation=cv2.INTER_NEAREST)
         return disparity * np.int16(self.factor)
@@ -330,12 +347,12 @@ class Rectifier:
     needed to *create* them), converts them once to fixed-point CV_16SC2 maps (faster remap,
     less memory) and uses bilinear interpolation (StereoVision's own rectify uses nearest
     neighbour, which adds up to 0.5 px of jitter to the matched edges). `rows` remaps only a
-    band of output rows.
+    band of output rows; `factor` rectifies straight to 1/factor resolution.
     """
 
     def __init__(self, calib_folder=CALIB_FOLDER):
         folder = Path(calib_folder)
-        self.maps = []
+        self._float_maps = []     # full-resolution float maps, kept to derive scaled maps
         for side in ("left", "right"):
             try:
                 map_x = np.load(folder / f"undistortion_map_{side}.npy")
@@ -345,13 +362,42 @@ class Rectifier:
                     f"No stereo calibration in '{folder}' ({exc.filename} missing). "
                     f"Run: python -m stereo_vision.calibrate calibrate <photos> --square <cm>"
                 ) from exc
-            self.maps.append(cv2.convertMaps(map_x, map_y, cv2.CV_16SC2))
+            self._float_maps.append((map_x.astype(np.float32), map_y.astype(np.float32)))
+        self._maps = {}           # factor -> [(fixed, frac) left, right], built on first use
 
-    def rectify(self, left_gray, right_gray, rows=None):
-        """Rectify a grayscale pair; rows=(start, stop) returns only that band of rows."""
-        start, stop = rows or (0, None)
+    def maps(self, factor=1):
+        """Fixed-point remap maps producing a 1/factor-resolution rectified image."""
+        if factor not in self._maps:
+            scaled = []
+            for map_x, map_y in self._float_maps:
+                if factor > 1:
+                    # Output pixel i at 1/factor covers full-res pixels [f*i, f*i+f): average the
+                    # map over that block (INTER_AREA), then express it in the downsampled
+                    # source's coordinates (centre of source block j is at full-res f*j+(f-1)/2)
+                    size = (map_x.shape[1] // factor, map_x.shape[0] // factor)
+                    map_x, map_y = ((cv2.resize(m, size, interpolation=cv2.INTER_AREA)
+                                     - (factor - 1) / 2) / factor for m in (map_x, map_y))
+                scaled.append(cv2.convertMaps(map_x, map_y, cv2.CV_16SC2))
+            self._maps[factor] = scaled
+        return self._maps[factor]
+
+    def rectify(self, left_gray, right_gray, rows=None, factor=1):
+        """
+        Rectify a grayscale pair.
+
+        rows=(start, stop) in FULL-resolution rows (multiples of factor) returns only that band.
+        factor=2 area-downsamples the source and rectifies at half resolution directly: ~3x
+        cheaper than rectifying full size and shrinking, same distances within ~0.4 px.
+        """
+        start, stop = rows or (0, left_gray.shape[0])
+        start, stop = start // factor, stop // factor
+        if factor > 1:
+            height, width = left_gray.shape
+            left_gray, right_gray = (cv2.resize(img, (width // factor, height // factor),
+                                                interpolation=cv2.INTER_AREA)
+                                     for img in (left_gray, right_gray))
         return tuple(cv2.remap(img, fixed[start:stop], frac[start:stop], cv2.INTER_LINEAR)
-                     for img, (fixed, frac) in zip((left_gray, right_gray), self.maps))
+                     for img, (fixed, frac) in zip((left_gray, right_gray), self.maps(factor)))
 
 
 @lru_cache(maxsize=None)
@@ -411,12 +457,15 @@ def compute_depth_from_frame(pair_img, rectifier, engine=None, rows=None):
     engine = engine or default_engine()
 
     start_time = time.time()
+    # Rectify straight to the engine's matching resolution (no full-size rectify + shrink)
+    start, stop = (0, IMG_HEIGHT) if rows is None else match_rows(rows, engine.factor)
+    band = engine.compute(*rectifier.rectify(left_gray, right_gray, (start, stop), engine.factor),
+                          prescaled=True)
     if rows is None:
-        disparity = engine.compute(*rectifier.rectify(left_gray, right_gray))
+        disparity = band
     else:
-        start, stop = match_rows(rows, engine.factor)
         disparity = np.full((IMG_HEIGHT, IMG_WIDTH), INVALID_DISPARITY, np.int16)
-        disparity[start:stop] = engine.compute(*rectifier.rectify(left_gray, right_gray, (start, stop)))
+        disparity[start:stop] = band
     log.info("Rectification + stereo matching (%s%s): %.4f seconds", engine,
              "" if rows is None else f", rows {rows[0]}-{rows[1]}", time.time() - start_time)
 
@@ -473,11 +522,17 @@ def create_block_map(disparity_map, distance_cm, downward=False, min_blob_area=M
     y_min = detection_rows(downward)[0]
     log.info("Distance limit: %d", distance_limit)
 
-    hits = detection_roi(disparity_map.shape, y_min) & (disparity_map >= distance_limit)
+    # Work on the ROI's bounding box only: pixels outside it are never hits, so blobs, points
+    # and their row-major order are identical to the full-frame computation (~2x less work)
+    box = (slice(y_min, DETECT_Y_MAX), slice(DETECT_X_MIN, DETECT_X_MAX))
+    roi = detection_roi(disparity_map.shape, y_min)[box]
+    hits = roi & (disparity_map[box] >= distance_limit)
     raw_count = int(hits.sum())
     hits = remove_small_blobs(hits, min_blob_area)
     block_list_y, block_list_x = np.nonzero(hits)
-    block_list_distance = disparity_map[block_list_y, block_list_x]
+    block_list_distance = disparity_map[box][block_list_y, block_list_x]
+    block_list_y += y_min
+    block_list_x += DETECT_X_MIN
 
     log.info("Found %d blocks (%d before noise filter)", len(block_list_y), raw_count)
     log.info("Block map creation time: %.4f seconds", time.time() - start_time)
