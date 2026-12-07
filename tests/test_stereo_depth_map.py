@@ -27,15 +27,22 @@ from stereo_vision.stereo_depth_map import (
     remove_small_blobs,
     save_block_map,
     split_stereo_image,
-    DISPARITY_AT_0CM,
     IMG_HEIGHT,
-    NEAR_DISPARITY,
     PHOTO_WIDTH,
     RESULT_PASS,
     RESULT_LEFT_TURN,
     RESULT_RIGHT_TURN,
-    RESULT_BLOCKED
+    RESULT_BLOCKED,
+    DecisionSmoother,
+    DistanceModel,
+    DEFAULT_DISTANCE_MODEL,
+    DISTANCE_MODEL_FILE,
+    load_distance_model,
+    run_live,
 )
+from stereo_vision.stereo_depth_map import MID_CM, NEAR_CM
+from stereo_vision import stereo_depth_map as sdm
+from stereo_vision.calibrate import distance_from_filename, fit_distance_model
 
 
 class TestStereoDepthmapFunctions(unittest.TestCase):
@@ -121,16 +128,19 @@ class TestStereoDepthmapFunctions(unittest.TestCase):
     def test_default_matcher_reaches_detection_thresholds(self):
         """Default preset can output the disparities the 30 cm default and NEAR branches need."""
         max_disp = max_raw_disparity(init_stereo_bm())
-        self.assertGreaterEqual(max_disp, DISPARITY_AT_0CM)   # any distance >= 0 cm is reachable
+        self.assertLess(disparity_to_cm(max_disp), 20)        # obstacles down to ~18 cm visible
         self.assertGreater(max_disp, cm_to_disparity(30))
-        self.assertGreater(max_disp, NEAR_DISPARITY)
+        self.assertGreater(max_disp, DEFAULT_DISTANCE_MODEL.disparity_at(NEAR_CM))
 
     def test_distance_conversion_round_trip(self):
         """cm -> disparity -> cm uses the same constants both ways."""
         for cm in (20, 30, 60, 100):
             self.assertAlmostEqual(disparity_to_cm(cm_to_disparity(cm)), cm, delta=1)
-        # Downward detection is the forward formula shifted by 10 cm
+        # Downward detection is the forward formula shifted by 10 cm (so it must exceed 10 cm)
         self.assertEqual(cm_to_disparity(40, downward=True), cm_to_disparity(30))
+        with self.assertRaises(ValueError):
+            cm_to_disparity(10, downward=True)
+        self.assertEqual(disparity_to_cm(0), float("inf"))   # at/below the offset = infinitely far
 
     def test_split_stereo_image_validates_size(self):
         """Wrong-sized photos raise a clear error instead of an IndexError later."""
@@ -197,6 +207,94 @@ class TestStereoDepthmapFunctions(unittest.TestCase):
             self.assertTrue(path.endswith("frame_BlockMap.jpg"))
             self.assertIsNotNone(cv2.imread(path))
         self.assertFalse(image.any())  # caller's image untouched
+
+
+class TestDistanceModel(unittest.TestCase):
+    """Fitted distance model: defaults unchanged, loading, fitting."""
+
+    def test_default_thresholds_match_original_raw_values(self):
+        """Default 1/distance curve reproduces the original '> 1220' and '> 950' comparisons."""
+        self.assertEqual(DEFAULT_DISTANCE_MODEL.disparity_at(NEAR_CM), 1220.0)
+        self.assertEqual(DEFAULT_DISTANCE_MODEL.disparity_at(MID_CM), 950.0)
+        x, y = [400], [200]  # right of centre, inside MID_POINT+200
+        self.assertEqual(analyze_block_list(x, y, [1221]), (RESULT_LEFT_TURN, 20))
+        self.assertEqual(analyze_block_list(x, y, [1220]), (RESULT_LEFT_TURN, 10))
+        self.assertEqual(analyze_block_list(x, y, [951]), (RESULT_LEFT_TURN, 10))
+        self.assertEqual(analyze_block_list(x, y, [950]), (RESULT_LEFT_TURN, 5))
+
+    def test_load_distance_model(self):
+        """Missing file -> default; JSON file -> fitted model used by the thresholds."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(load_distance_model(tmp), DEFAULT_DISTANCE_MODEL)
+            (Path(tmp) / DISTANCE_MODEL_FILE).write_text(
+                '{"disparity_scale": 30000, "disparity_offset": 300}')
+            model = load_distance_model(tmp)
+        self.assertEqual(model, DistanceModel(30000, 300))
+        # With this model NEAR (28.85 cm) is raw ~1340: 1300 is no longer "near"
+        self.assertEqual(analyze_block_list([400], [200], [1300], model=model), (RESULT_LEFT_TURN, 10))
+        self.assertEqual(cm_to_disparity(30, model=model), 1300)
+
+    def test_fit_distance_model(self):
+        """Exact 1/distance samples are recovered with ~zero residuals; bad input is rejected."""
+        truth = DistanceModel(48000, 20)   # f=500 px, 6 cm baseline: 500*6*16 = 48000
+        samples = [(cm, truth.disparity_at(cm)) for cm in (30, 50, 70, 90)]
+        model, residuals = fit_distance_model(samples)
+        self.assertAlmostEqual(model.disparity_scale, 48000, places=3)
+        self.assertAlmostEqual(model.disparity_offset, 20, places=3)
+        self.assertLess(float(np.max(np.abs(residuals))), 1e-4)
+        # DistanceModel.through hits both points exactly
+        through = DistanceModel.through((30, 1000.0), (60, 600.0))
+        self.assertAlmostEqual(through.disparity_at(30), 1000.0)
+        self.assertAlmostEqual(through.distance_at(600.0), 60.0)
+        with self.assertRaises(ValueError):
+            fit_distance_model([(30, 1000), (30, 1010)])        # one distance only
+        with self.assertRaises(ValueError):
+            fit_distance_model([(30, 500), (60, 900)])          # disparity rising with distance
+
+    def test_distance_from_filename(self):
+        self.assertEqual(distance_from_filename("40cm.png"), 40.0)
+        self.assertEqual(distance_from_filename("dir/62.5_box.jpg"), 62.5)
+        self.assertIsNone(distance_from_filename("box.jpg"))
+
+
+class TestLiveMode(unittest.TestCase):
+    """Decision smoothing and the live camera loop (with a fake camera)."""
+
+    def test_smoother_blocks_immediately_and_needs_majority_to_clear(self):
+        s = DecisionSmoother(window=5)
+        self.assertEqual(s.update(RESULT_LEFT_TURN, 10), (RESULT_LEFT_TURN, 10))
+        self.assertEqual(s.update(RESULT_BLOCKED, 0), (RESULT_BLOCKED, 0))     # stop at once
+        self.assertEqual(s.update(RESULT_PASS, 0), (RESULT_BLOCKED, 0))        # 1 pass vs 1 block
+        self.assertEqual(s.update(RESULT_PASS, 0), (RESULT_BLOCKED, 0))        # 2/4: no majority
+        self.assertEqual(s.update(RESULT_PASS, 0), (RESULT_PASS, 0))           # 3/5: clear
+
+    def test_smoother_ignores_single_frame_flicker(self):
+        s = DecisionSmoother(window=3)
+        for _ in range(3):
+            s.update(RESULT_RIGHT_TURN, -10)
+        self.assertEqual(s.update(RESULT_LEFT_TURN, 20), (RESULT_RIGHT_TURN, -10))
+        self.assertEqual(DecisionSmoother(1).update(RESULT_LEFT_TURN, 5), (RESULT_LEFT_TURN, 5))
+
+    def test_run_live_with_fake_camera(self):
+        """3 frames of a close object on the right -> smoothed left turn, callback per frame."""
+        rng = np.random.default_rng(1)
+        left = cv2.GaussianBlur(rng.integers(0, 255, (IMG_HEIGHT, 640), np.uint8), (3, 3), 0)
+        right = np.roll(left, -20, axis=1)
+        right[150:470, 420:600] = np.roll(left, -80, axis=1)[150:470, 420:600]
+        frame = cv2.cvtColor(np.hstack([left, right]), cv2.COLOR_GRAY2BGR)
+
+        camera = MagicMock()
+        camera.isOpened.return_value = True
+        camera.read.side_effect = [(True, frame)] * 3 + [(False, None)]
+        identity = MagicMock()
+        identity.rectify.side_effect = lambda frames: frames
+        decisions = []
+        with patch.object(sdm.cv2, "VideoCapture", return_value=camera),                 patch.object(sdm, "load_calibration", return_value=identity),                 patch.object(sdm, "load_distance_model", return_value=DEFAULT_DISTANCE_MODEL):
+            result = run_live(0, 30, show=False, window=3,
+                              on_decision=lambda *d: decisions.append(d))
+        self.assertEqual(result, (RESULT_LEFT_TURN, 10))
+        self.assertEqual(len(decisions), 3)
+        camera.release.assert_called_once()
 
 
 if __name__ == '__main__':

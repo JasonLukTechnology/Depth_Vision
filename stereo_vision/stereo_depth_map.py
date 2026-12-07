@@ -10,12 +10,19 @@ examples/obstacle_detection.py can run it once and reuse the intermediate result
     split_stereo_image  ->  load_calibration().rectify  ->  compute_stereo_depth_map
         ->  create_block_map (obstacle pixels)  ->  analyze_block_list (turn decision)
 
-`compute_depth` bundles the first three steps, `navigate` the last two, and
-`process_stereo_image` runs the whole thing for one image file.
+`compute_depth_from_frame` bundles the first three steps (`compute_depth` does the same
+for an image file), `navigate` the last two, `process_stereo_image` runs the whole thing for
+one image file and `run_live` runs it continuously on a stereo camera with DecisionSmoother.
+
+Distances are converted with a 1/distance DistanceModel. The built-in default comes from the
+author's camera; stereo_vision/calibrate.py fits a new one for your rig and saves it next to
+the calibration files (distance_model.json), where load_distance_model picks it up.
 """
+import json
 import logging
 import time
 import warnings
+from collections import Counter, deque
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -33,9 +40,9 @@ DEFAULT_PARAMS = {
     'pre_filter_cap': 55,       # Pre Filter Cap (1-63)
     'min_disparity': 0,         # Min Disparity
     # Number of disparities (> 0 and divisible by 16). 96 -> max raw disparity (0+96-1)*16 = 1520,
-    # the smallest multiple of 16 covering DISPARITY_AT_0CM (1455), so every distance down to 0 cm
-    # and the NEAR_DISPARITY (1220) turn branches are reachable. (64 capped at 1008 = ~54 cm,
-    # which made the 30 cm default never detect anything.) Re-tune on your camera if needed.
+    # which with the default DistanceModel reaches obstacles down to ~18 cm, so the 30 cm default
+    # and the NEAR (1220) turn branches are reachable. (64 capped at 1008 = ~54 cm, which made the
+    # 30 cm default never detect anything.) Re-tune on your camera if needed.
     'num_disparities': 96,
     'texture_threshold': 0,     # Texture Threshold
     'uniqueness_ratio': 8,      # Uniqueness Ratio
@@ -65,18 +72,24 @@ CENTER_GAP_X = (230, 470)    # ... where the centre columns are skipped (only th
 Y_MIN_FORWARD = 150          # first scanned row when looking forward
 Y_MIN_DOWNWARD = 100         # first scanned row when looking downward
 
-# Empirical linear calibration between distance and RAW StereoBM disparity
-# (StereoBM returns disparity * 16, so these are fixed-point values):
-#     raw_disparity = DISPARITY_AT_0CM - DISPARITY_PER_CM * distance_cm
-# Larger disparity = closer object. Used in both directions (cm -> limit, disparity -> cm),
-# so the two conversions can never drift apart again (previously 8.145 vs 8.125).
-DISPARITY_AT_0CM = 1455
-DISPARITY_PER_CM = 8.145
+# Distance <-> RAW StereoBM disparity (StereoBM returns disparity * 16, fixed-point) follows
+# stereo geometry, disparity = focal * baseline / distance, so the model is
+#     raw_disparity = DISPARITY_SCALE / distance_cm + DISPARITY_OFFSET
+# (a straight line, as used before, was off by up to ~8 cm over 35-90 cm).
+# Larger disparity = closer object. Re-fit it for your camera with
+# `python -m stereo_vision.calibrate fit-distance` (see README "Calibration guide").
 DOWNWARD_OFFSET_CM = 10      # looking downward, the detection distance is shifted by 10 cm
+DISTANCE_MODEL_FILE = 'distance_model.json'  # fitted model, stored inside the calibration folder
 
-# Raw-disparity thresholds used by analyze_block_list to grade how close the nearest obstacle is
-NEAR_DISPARITY = 1220        # ~29 cm: obstacle very close -> sharper turn
-MID_DISPARITY = 950          # ~62 cm: obstacle close-ish -> moderate turn
+# Distance thresholds used by analyze_block_list to grade how close the nearest obstacle is.
+# Expressed in cm so they follow a re-fitted DistanceModel.
+NEAR_CM = 28.85              # obstacle very close -> sharper turn
+MID_CM = 62.0                # obstacle close-ish  -> moderate turn
+# The author's original camera used the raw thresholds 1220 (near) and 950 (mid) at the distances
+# above; the default model is the 1/distance curve through exactly those two points, so turn
+# decisions on that camera are unchanged.
+NEAR_RAW_ORIGINAL = 1220
+MID_RAW_ORIGINAL = 950
 
 # Noise filter: hit regions (8-connected) smaller than this many pixels are dropped before
 # analysis, because analyze_block_list uses the x-min/x-max/max-disparity of ALL hits and a
@@ -91,6 +104,47 @@ RESULT_RIGHT_TURN = 2
 RESULT_BLOCKED = 3
 
 
+class DistanceModel(NamedTuple):
+    """Stereo distance model: raw_disparity = disparity_scale / cm + disparity_offset."""
+    disparity_scale: float       # ~ focal_px * baseline_cm * 16 (raw disparity * cm)
+    disparity_offset: float      # raw disparity at infinite distance (~0 for an ideal rig)
+
+    @classmethod
+    def through(cls, point_a, point_b):
+        """The model passing exactly through two (distance_cm, raw_disparity) points."""
+        (cm_a, raw_a), (cm_b, raw_b) = point_a, point_b
+        scale = (raw_a - raw_b) / (1 / cm_a - 1 / cm_b)
+        return cls(scale, raw_b - scale / cm_b)
+
+    def disparity_at(self, distance_cm):
+        """Raw disparity (float) expected for an object at `distance_cm` (> 0)."""
+        if distance_cm <= 0:
+            raise ValueError(f"distance must be > 0 cm, got {distance_cm}")
+        # round(): float noise must not move a threshold like 1220.0 to 1219.9999999
+        return round(self.disparity_scale / distance_cm + self.disparity_offset, 6)
+
+    def distance_at(self, raw_disparity):
+        """Distance in cm (float) for a raw disparity value; inf when at/below the offset."""
+        excess = raw_disparity - self.disparity_offset
+        return self.disparity_scale / excess if excess > 0 else float("inf")
+
+
+DEFAULT_DISTANCE_MODEL = DistanceModel.through((NEAR_CM, NEAR_RAW_ORIGINAL),
+                                               (MID_CM, MID_RAW_ORIGINAL))
+
+
+def load_distance_model(calib_folder=CALIB_FOLDER):
+    """Fitted DistanceModel from <calib_folder>/distance_model.json, or the built-in default."""
+    path = Path(calib_folder) / DISTANCE_MODEL_FILE
+    if not path.exists():
+        return DEFAULT_DISTANCE_MODEL
+    model = DistanceModel(**json.loads(path.read_text()))
+    if model.disparity_scale <= 0:
+        raise ValueError(f"{path}: disparity_scale must be positive (closer = larger disparity)")
+    log.info("Using fitted distance model from %s: %s", path, model)
+    return model
+
+
 class DepthResult(NamedTuple):
     """Everything produced by the depth stage, so callers never have to recompute it."""
     left_frame: np.ndarray       # left BGR frame (unrectified), for display/overlays
@@ -100,16 +154,19 @@ class DepthResult(NamedTuple):
     max_disparity: int           # largest raw disparity the matcher can output with its params
 
 
-def cm_to_disparity(distance_cm, downward=False):
-    """Convert a detection distance (cm) to the raw-disparity limit used for detection."""
+def cm_to_disparity(distance_cm, downward=False, model=DEFAULT_DISTANCE_MODEL):
+    """Convert a detection distance (cm) to the raw-disparity limit used for detection.
+
+    Looking downward the distance is shortened by DOWNWARD_OFFSET_CM, so it must exceed that.
+    """
     if downward:
         distance_cm -= DOWNWARD_OFFSET_CM
-    return int(DISPARITY_AT_0CM - DISPARITY_PER_CM * distance_cm)
+    return int(model.disparity_at(distance_cm))
 
 
-def disparity_to_cm(raw_disparity):
-    """Inverse of cm_to_disparity (forward-looking): raw disparity -> approximate distance in cm."""
-    return int((DISPARITY_AT_0CM - raw_disparity) / DISPARITY_PER_CM)
+def disparity_to_cm(raw_disparity, model=DEFAULT_DISTANCE_MODEL):
+    """Inverse of cm_to_disparity (forward-looking): raw disparity -> distance in cm (float, may be inf)."""
+    return round(model.distance_at(raw_disparity), 1)
 
 
 def init_stereo_bm(params=None):
@@ -186,13 +243,22 @@ def compute_depth(image_path, calib_folder=CALIB_FOLDER, sbm=None):
     pair_img = cv2.imread(str(image_path))
     if pair_img is None:
         raise ValueError(f"Failed to load image from {image_path}")
+    return compute_depth_from_frame(pair_img, load_calibration(calib_folder), sbm)
 
+
+def compute_depth_from_frame(pair_img, calibration, sbm=None):
+    """
+    Rectify one side-by-side BGR frame and compute its disparity map.
+
+    Shared by the image-file path (compute_depth) and the live camera loop (run_live), so both
+    use exactly the same processing.
+    """
     left_frame, right_frame = split_stereo_image(pair_img)
     left_gray = cv2.cvtColor(left_frame, cv2.COLOR_BGR2GRAY)
     right_gray = cv2.cvtColor(right_frame, cv2.COLOR_BGR2GRAY)
 
     start_time = time.time()
-    rectified_pair = load_calibration(calib_folder).rectify((left_gray, right_gray))
+    rectified_pair = calibration.rectify((left_gray, right_gray))
 
     sbm = sbm or init_stereo_bm()
     disparity_color, _, disparity = compute_stereo_depth_map(rectified_pair, sbm)
@@ -225,7 +291,8 @@ def remove_small_blobs(mask, min_area=MIN_BLOB_AREA):
     return keep[labels]
 
 
-def create_block_map(disparity_map, distance_cm, downward=False, min_blob_area=MIN_BLOB_AREA):
+def create_block_map(disparity_map, distance_cm, downward=False, min_blob_area=MIN_BLOB_AREA,
+                     model=DEFAULT_DISTANCE_MODEL):
     """
     Find every pixel in the detection region that is closer than `distance_cm`.
 
@@ -244,7 +311,7 @@ def create_block_map(disparity_map, distance_cm, downward=False, min_blob_area=M
             f"the detection region {DETECT_X_MAX}x{DETECT_Y_MAX}"
         )
 
-    distance_limit = cm_to_disparity(distance_cm, downward)
+    distance_limit = cm_to_disparity(distance_cm, downward, model)
     y_min = Y_MIN_DOWNWARD if downward else Y_MIN_FORWARD
     log.info("Distance limit: %d", distance_limit)
 
@@ -272,7 +339,8 @@ def save_block_map(image_path, block_map, block_list_x, block_list_y):
     return str(output_path)
 
 
-def analyze_block_list(block_list_x, block_list_y, block_list_distance):
+def analyze_block_list(block_list_x, block_list_y, block_list_distance,
+                       model=DEFAULT_DISTANCE_MODEL):
     """
     Analyze detected blocks to determine navigation direction.
 
@@ -291,21 +359,25 @@ def analyze_block_list(block_list_x, block_list_y, block_list_distance):
 
     log.info("X range: %d to %d", x_min, x_max)
     log.info("Y range: %d to %d", y_min, y_max)
-    log.info("Nearest obstacle: ~%d cm", disparity_to_cm(distance_max))
+    log.info("Nearest obstacle: ~%.0f cm", disparity_to_cm(distance_max, model))
+
+    # NEAR_CM / MID_CM converted with the active model (float, so no rounding shifts them)
+    near_disparity = model.disparity_at(NEAR_CM)
+    mid_disparity = model.disparity_at(MID_CM)
 
     # Determine navigation direction based on obstacle position.
-    # Order matters: the closest (NEAR_DISPARITY) cases win before the MID/far ones.
-    if x_min > MID_POINT + 150 and distance_max > NEAR_DISPARITY:
+    # Order matters: the closest (NEAR) cases win before the MID/far ones.
+    if x_min > MID_POINT + 150 and distance_max > near_disparity:
         return RESULT_LEFT_TURN, 10   # Near obstacle at the far right edge
-    elif x_max < MID_POINT - 150 and distance_max > NEAR_DISPARITY:
+    elif x_max < MID_POINT - 150 and distance_max > near_disparity:
         return RESULT_RIGHT_TURN, -10  # Near obstacle at the far left edge
-    elif x_min > MID_POINT and distance_max > NEAR_DISPARITY:
+    elif x_min > MID_POINT and distance_max > near_disparity:
         return RESULT_LEFT_TURN, 20   # Near obstacle right of centre
-    elif x_max < MID_POINT and distance_max > NEAR_DISPARITY:
+    elif x_max < MID_POINT and distance_max > near_disparity:
         return RESULT_RIGHT_TURN, -20  # Near obstacle left of centre
-    elif MID_POINT < x_min < MID_POINT + 200 and distance_max > MID_DISPARITY:
+    elif MID_POINT < x_min < MID_POINT + 200 and distance_max > mid_disparity:
         return RESULT_LEFT_TURN, 10   # Mid-range obstacle right of centre
-    elif MID_POINT - 200 < x_max < MID_POINT and distance_max > MID_DISPARITY:
+    elif MID_POINT - 200 < x_max < MID_POINT and distance_max > mid_disparity:
         return RESULT_RIGHT_TURN, -10  # Mid-range obstacle left of centre
     elif x_min > MID_POINT:
         return RESULT_LEFT_TURN, 5    # Distant obstacle on the right
@@ -316,7 +388,7 @@ def analyze_block_list(block_list_x, block_list_y, block_list_distance):
 
 
 def navigate(disparity, distance_cm, downward=False, max_disparity=None,
-             min_blob_area=MIN_BLOB_AREA):
+             min_blob_area=MIN_BLOB_AREA, model=DEFAULT_DISTANCE_MODEL):
     """
     Detect obstacles in a raw disparity map and decide how to steer.
 
@@ -325,19 +397,19 @@ def navigate(disparity, distance_cm, downward=False, max_disparity=None,
     """
     # Warn when the requested distance needs a disparity the matcher can never produce:
     # detection would then silently always report "no obstacles".
-    distance_limit = cm_to_disparity(distance_cm, downward)
+    distance_limit = cm_to_disparity(distance_cm, downward, model)
     if max_disparity is not None and distance_limit > max_disparity:
         warnings.warn(
             f"Detection limit {distance_limit} exceeds the matcher's max raw disparity "
-            f"{max_disparity}; nothing closer than ~{disparity_to_cm(max_disparity)} cm can be "
+            f"{max_disparity}; nothing closer than ~{disparity_to_cm(max_disparity, model):.0f} cm can be "
             f"detected. Increase num_disparities or the detection distance.",
             stacklevel=2,
         )
 
-    blocks = create_block_map(disparity, distance_cm, downward, min_blob_area)
+    blocks = create_block_map(disparity, distance_cm, downward, min_blob_area, model)
 
     start_time = time.time()
-    result, angle = analyze_block_list(*blocks)
+    result, angle = analyze_block_list(*blocks, model=model)
     log.info("Analysis time: %.4f seconds", time.time() - start_time)
 
     return result, angle, blocks
@@ -378,17 +450,115 @@ def process_stereo_image(image_path, distance_cm, downward=False, calib_folder=C
 
     depth = compute_depth(image_path, calib_folder)
     result, angle, _ = navigate(depth.disparity, distance_cm, downward, depth.max_disparity,
-                                min_blob_area)
+                                min_blob_area, load_distance_model(calib_folder))
 
     log.info(describe_result(result, angle))
     return result, angle
+
+
+class DecisionSmoother:
+    """
+    Steady the per-frame decisions of a live camera.
+
+    Single frames flicker (noise, motion blur), so turns and "clear" only take effect once they
+    win a majority of the last `window` frames. Safety first: RESULT_BLOCKED takes effect
+    immediately, and because blocked frames stay in the history, the robot only leaves "stop"
+    once most recent frames agree the way is open (hysteresis).
+    """
+
+    def __init__(self, window=5):
+        if window < 1:
+            raise ValueError("window must be >= 1")
+        self.history = deque(maxlen=window)
+        self.current = (RESULT_PASS, 0)
+
+    def update(self, result, angle):
+        """Add one frame's (result, angle) and return the smoothed (result, angle)."""
+        self.history.append((result, angle))
+        if result == RESULT_BLOCKED:
+            self.current = (RESULT_BLOCKED, 0)   # never delay a stop
+            return self.current
+
+        top, votes = Counter(r for r, _ in self.history).most_common(1)[0]
+        if votes > len(self.history) // 2:       # strict majority, otherwise keep the last decision
+            # Angle: median of the winning result's angles, so one extreme frame can't dominate
+            angles = [a for r, a in self.history if r == top]
+            self.current = (top, int(np.median(angles)))
+        return self.current
+
+
+def open_stereo_camera(camera=0):
+    """Open a side-by-side stereo camera and request the 1280x480 frame size this module expects."""
+    cap = cv2.VideoCapture(camera)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open camera {camera}")
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, PHOTO_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, IMG_HEIGHT)
+    return cap
+
+
+def run_live(camera=0, distance_cm=30, downward=False, calib_folder=CALIB_FOLDER,
+             min_blob_area=MIN_BLOB_AREA, window=5, show=True, max_frames=None, on_decision=None):
+    """
+    Run obstacle detection continuously on a stereo camera.
+
+    Args:
+        camera: OpenCV camera index (or video file / stream URL with side-by-side frames)
+        window: DecisionSmoother window in frames (1 = no smoothing)
+        show: draw the disparity overlay + decision in a window ('q' quits)
+        max_frames: stop after this many frames (None = until 'q' or the stream ends)
+        on_decision: optional callback(result, angle) per frame with the SMOOTHED decision,
+                     e.g. to drive the motors
+
+    Returns:
+        The last smoothed (result, angle).
+    """
+    calibration = load_calibration(calib_folder)   # loaded once, reused every frame
+    model = load_distance_model(calib_folder)
+    sbm = init_stereo_bm()
+    smoother = DecisionSmoother(window)
+    cap = open_stereo_camera(camera)
+    frames = 0
+    try:
+        while max_frames is None or frames < max_frames:
+            ok, pair_img = cap.read()
+            if not ok:
+                log.info("Camera stream ended")
+                break
+            frames += 1
+
+            depth = compute_depth_from_frame(pair_img, calibration, sbm)
+            raw = navigate(depth.disparity, distance_cm, downward, depth.max_disparity,
+                           min_blob_area, model)[:2]
+            result, angle = smoother.update(*raw)
+            log.info("Frame %d: %s (raw: %s)", frames, describe_result(result, angle),
+                     describe_result(*raw))
+            if on_decision:
+                on_decision(result, angle)
+
+            if show:
+                overlay = cv2.addWeighted(depth.left_frame, 0.5, depth.disparity_color, 0.5, 0.0)
+                cv2.putText(overlay, describe_result(result, angle), (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+                cv2.imshow("Stereo navigation (q to quit)", overlay)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+    finally:
+        cap.release()
+        if show:
+            cv2.destroyAllWindows()
+    return smoother.current
 
 
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Stereo vision depth mapping for navigation")
-    parser.add_argument("image", help="Path to stereo image file")
+    parser.add_argument("image", nargs="?", help="Path to stereo image file (omit with --camera)")
+    parser.add_argument("--camera", type=int, help="Run live on this stereo camera index instead")
+    parser.add_argument("--smooth", type=int, default=5,
+                        help="Live mode: decision smoothing window in frames (1 = off)")
+    parser.add_argument("--no-show", action="store_true", help="Live mode: no preview window")
     parser.add_argument("--distance", type=int, default=30, help="Detection distance in cm")
     parser.add_argument("--downward", action="store_true", help="Look downward for obstacles")
     parser.add_argument("--calib", default=CALIB_FOLDER, help="Calibration results folder")
@@ -397,9 +567,15 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true", help="Only print the final decision")
 
     args = parser.parse_args()
+    if (args.image is None) == (args.camera is None):
+        parser.error("give either an image path or --camera N")
     setup_logging(not args.quiet)
 
-    result, angle = process_stereo_image(args.image, args.distance, args.downward, args.calib,
-                                         args.min_blob)
+    if args.camera is not None:
+        result, angle = run_live(args.camera, args.distance, args.downward, args.calib,
+                                 args.min_blob, args.smooth, show=not args.no_show)
+    else:
+        result, angle = process_stereo_image(args.image, args.distance, args.downward,
+                                             args.calib, args.min_blob)
     if args.quiet:
         print(describe_result(result, angle))
