@@ -7,6 +7,8 @@ This project provides a stereo vision-based depth mapping and obstacle detection
 - Depth map generation from stereo camera images
 - Obstacle detection with configurable distance thresholds
 - Navigation decision-making (left turn, right turn, stop, or continue)
+- Fast, accurate matching: SGBM at half resolution by default (2.4-3.8x faster than the original
+  full-resolution StereoBM, ~5x fewer edge pixels misread as obstacle); StereoBM still selectable
 - Vectorized (NumPy) obstacle detection with a small-blob noise filter
 - Live camera mode with decision smoothing (stops immediately, steadies turns)
 - Built-in calibration tools: chessboard capture, stereo calibration, distance-model fitting
@@ -19,7 +21,8 @@ This project provides a stereo vision-based depth mapping and obstacle detection
 - Python 3.8+ (tested on 3.12)
 - OpenCV
 - NumPy
-- [StereoVision](https://github.com/erget/StereoVision) library
+- [StereoVision](https://github.com/erget/StereoVision) library - only for the calibration step;
+  navigation loads the exported calibration files directly, so the robot doesn't need it
 
 ### Setup
 
@@ -61,15 +64,18 @@ python -m stereo_vision.stereo_depth_map path/to/stereo_image.jpg --distance 40 
 | `--calib` | `calib_result` | StereoVision calibration folder |
 | `--min-blob` | 50 | Noise filter: ignore obstacle regions smaller than this many pixels (0 = off). Untuned; adjust on real footage |
 | `--quiet` | off | Print only the final decision |
+| `--matcher` | `sgbm` | `sgbm` (best quality) or `bm` (the original StereoBM) |
+| `--scale` | 0.5 | Matching resolution: `0.5` = half (fast) or `1` = full (finest distance steps) |
 | `--camera N` | - | Live mode: read camera N instead of an image (give either an image or `--camera`) |
 | `--smooth` | 5 | Live mode: decision smoothing window in frames (1 = off) |
 | `--no-show` | off | Live mode: no preview window |
 
 Input must be a 1280x480 side-by-side stereo photo (left camera on the left half).
 
-> **Note:** the default `num_disparities=96` lets the matcher output raw disparities up to 1520, which with the
-> default distance model reaches obstacles down to ≈18 cm. If you lower it, close distances become undetectable
-> (e.g. 64 → nothing closer than ≈50 cm); a warning is printed when the requested distance is out of range.
+> **Note:** `num_disparities=96` (full-resolution pixels) lets the default engine output raw disparities up to
+> 1504, which with the default distance model reaches obstacles down to ≈18 cm. If you lower it, close distances
+> become undetectable (e.g. 64 → nothing closer than ≈50 cm); a warning is printed when a requested distance is
+> out of range.
 
 ### Live Camera Mode
 
@@ -83,6 +89,51 @@ Single frames flicker, so decisions are smoothed over the last `--smooth` frames
 only takes effect when it wins a majority of them, while **"Blocked - stop" takes effect immediately**
 and is only lifted once most recent frames agree the way is open. From code, pass
 `on_decision=callback` to `run_live` to receive each smoothed `(result, angle)` (e.g. to drive motors).
+
+### Performance
+
+Measured end to end (rectify + match + detect + decide) on a desktop x86 CPU limited to 4 and 1
+threads, using synthetic 1280x480 frames. **Not measured on ARM** (e.g. Raspberry Pi): expect every
+number to be several times higher there; the relative gain is likely similar but untested.
+
+| Pipeline | 4 threads | 1 thread |
+|---|---|---|
+| Before: StereoBM full-res + StereoVision rectify + colour map every frame | 13.6 ms | 28.6 ms |
+| Now `--matcher bm --scale 1` (same matcher, new pipeline) | 13.5 ms | 22.0 ms |
+| **Now default: SGBM at half resolution** | **5.6 ms** | **7.5 ms** |
+
+Accuracy against ground truth: synthetic scenes with a close object over a background, half of
+them "hard" (low-texture band, weak-texture object, 12% exposure mismatch between the cameras,
+sensor noise); mean of 10 scenes:
+
+| Matcher | Coverage | Bad pixels (>1.5 px) | Edge pixels read as near | Background read as near | Missed obstacle pixels | Correct decisions |
+|---|---|---|---|---|---|---|
+| StereoBM block 23, full res (original) | 76.6% | 1.18% | 492 | 0 | 1845 | 10/10 |
+| **SGBM block 5, half res (default)** | **79.2%** | 1.63% | **104** | **0** | **1327** | **10/10** |
+
+Also checked, default vs original: no false obstacles anywhere in the background at any detection
+limit (swept down to 5 px above the background disparity), "no obstacles" on empty scenes, a small
+30 px box is detected in 10/10 scenes (77% vs 70% of its pixels), and a 10 px-wide pole is
+detected in 9/10 scenes (original: 0/10). **Very thin obstacles (~6 px wide, e.g. a chair leg at a
+distance) are not detected by either matcher.** The SGBM bad-pixel rate is a little higher: its
+extra errors are in textureless background, far from the detection limit.
+
+Where the speed comes from:
+
+- **Half-resolution matching** (`--scale 0.5`): ~4x fewer pixels and half the disparity range; the
+  result is upsampled back to 640x480, so detection, thresholds and the distance model are unchanged.
+  Distances come in slightly coarser steps (a fitted model's residuals were 0.8 cm vs 0.2 cm full-res).
+- **Row cropping**: without a preview only the rows the detector scans (+32 rows margin) are rectified
+  and matched. StereoBM gives bit-identical results; SGBM differs on ~1% of edge pixels with no
+  accuracy loss, never in the decision.
+- **Lazy colour map**: the JET visualisation is built only when something displays/saves it.
+- **Fixed-point rectification maps** loaded once; bilinear instead of nearest-neighbour sampling
+  (smoother edges for sub-pixel matching; not measurable on the synthetic rig).
+- **Live mode** reads the camera in a background thread and always processes the newest frame,
+  so a slow frame never makes the robot react to old images (it waits up to 10 s for a slow
+  camera's first frame, 2 s for later ones).
+
+SGBM parameters (`SGBM_PARAMS`) are tuned on synthetic scenes only; check them on your own footage.
 
 ### Visual Example
 
@@ -207,10 +258,10 @@ navigation then uses automatically (the CLI logs "Using fitted distance model ..
 test run:
 
 ```
-    35.0 cm  disparity  1356.0  residual -0.0 cm
+    35.0 cm  disparity  1360.0  residual -0.1 cm
     ...
-    90.0 cm  disparity   516.0  residual -0.2 cm
-Fitted DistanceModel(disparity_scale=48053.9, disparity_offset=-16.8) from 8 samples (35-90 cm); max |residual| 0.2 cm
+    90.0 cm  disparity   516.0  residual -0.8 cm
+Fitted DistanceModel(disparity_scale=48243.6, disparity_offset=-15.5) from 8 samples (35-90 cm); max |residual| 0.8 cm
 ```
 
 - **Residuals** = real distance minus the distance the model predicts from each photo. On a real
@@ -229,9 +280,10 @@ python -m stereo_vision.stereo_depth_map distance_photos/40cm.png --distance 50
 
 The logged "Nearest obstacle" should be close to 40 cm (the test run logged `~40 cm`) and the
 decision should be a stop or turn.
-Note: the default matcher range (`num_disparities=96`) tops out at a raw disparity of 1520; if your
+Note: the default matcher range (`num_disparities=96`) tops out at a raw disparity of 1504; if your
 fitted model needs more for your closest distances, a warning tells you to raise `num_disparities`
-(then redo step 4).
+(then redo step 4). Fit with the same `--matcher` / `--scale` you navigate with (both default to
+the navigation defaults).
 
 ## Project Structure
 
@@ -249,4 +301,4 @@ This project is licensed under the MIT License - see the [license.md](license.md
 ## Acknowledgements
 
 - OpenCV for computer vision algorithms
-- StereoVision library for camera calibration utilities
+- StereoVision library for the stereo calibration step

@@ -7,8 +7,18 @@ for navigation assistance.
 Pipeline (each step is a reusable function so callers such as
 examples/obstacle_detection.py can run it once and reuse the intermediate results):
 
-    split_stereo_image  ->  load_calibration().rectify  ->  compute_stereo_depth_map
+    split_stereo_image  ->  Rectifier.rectify  ->  DisparityEngine.compute
         ->  create_block_map (obstacle pixels)  ->  analyze_block_list (turn decision)
+
+Speed/quality design (measured on synthetic scenes with ground truth, see README "Performance"):
+  * DisparityEngine defaults to SGBM (3-way) at HALF resolution: ~5x fewer edge/false-near
+    pixels than full-res StereoBM and 2.4-3.8x faster end to end. Results are upsampled to 640x480 raw
+    disparity, so detection, thresholds and the distance model don't care which engine ran.
+  * Only the image rows the detector scans are rectified and matched (when no full-frame
+    visualisation is needed), and the colour map is only built if something displays it.
+  * Rectification uses fixed-point remap maps loaded straight from the calibration .npy files,
+    so StereoVision is only needed for the calibration step, not on the robot.
+  * Live mode reads the camera in a background thread and always processes the newest frame.
 
 `compute_depth_from_frame` bundles the first three steps (`compute_depth` does the same
 for an image file), `navigate` the last two, `process_stereo_image` runs the whole thing for
@@ -20,9 +30,12 @@ the calibration files (distance_model.json), where load_distance_model picks it 
 """
 import json
 import logging
+import threading
 import time
 import warnings
 from collections import Counter, deque
+from dataclasses import dataclass
+from functools import cached_property
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -33,22 +46,53 @@ import numpy as np
 # Library logs at INFO; the CLI entry points call setup_logging() so output still shows by default
 log = logging.getLogger(__name__)
 
-# Stereo Block Matching parameters
-DEFAULT_PARAMS = {
+# Disparity engine defaults: which matcher, and the resolution it runs at (1 = full 640x480,
+# 0.5 = 320x240, ~4x fewer pixels and half the disparity range -> ~8x less matching work).
+DEFAULT_MATCHER = 'sgbm'
+DEFAULT_SCALE = 0.5
+
+# StereoBM parameters (the original preset; block sizes are at the matching resolution, so this
+# preset is meant for scale=1: `--matcher bm --scale 1`)
+BM_PARAMS = {
     'sad_window_size': 23,      # SAD Windows Size (odd 5-255)
     'pre_filter_size': 255,     # Pre Filter Size (odd 5-255)
     'pre_filter_cap': 55,       # Pre Filter Cap (1-63)
     'min_disparity': 0,         # Min Disparity
-    # Number of disparities (> 0 and divisible by 16). 96 -> max raw disparity (0+96-1)*16 = 1520,
-    # which with the default DistanceModel reaches obstacles down to ~18 cm, so the 30 cm default
-    # and the NEAR (1220) turn branches are reachable. (64 capped at 1008 = ~54 cm, which made the
-    # 30 cm default never detect anything.) Re-tune on your camera if needed.
+    # Number of disparities in FULL-resolution pixels (DisparityEngine scales it; the scaled value
+    # must stay a multiple of 16). 96 -> max raw disparity ~1520, which with the default
+    # DistanceModel reaches obstacles down to ~18 cm, so the 30 cm default and the NEAR (1220)
+    # turn branches are reachable. (64 capped at 1008 = ~54 cm: the 30 cm default never fired.)
     'num_disparities': 96,
     'texture_threshold': 0,     # Texture Threshold
     'uniqueness_ratio': 8,      # Uniqueness Ratio
-    'speckle_range': 40,        # Speckle Range
+    'speckle_range': 40,        # Speckle Range (StereoBM: in raw x16 units, 40 = 2.5 px)
     'speckle_window_size': 300  # Speckle Size
 }
+
+# StereoSGBM parameters (default engine, tuned for scale=0.5 on synthetic scenes with ground truth;
+# untuned on real footage). SGBM adds smoothness penalties across the image, so it keeps object
+# edges tighter than block matching. The penalties/uniqueness below were chosen so that, unlike
+# looser settings, SGBM does not smear a ~6 px disparity bias into low-texture background
+# (which caused false stops when the detection limit was close to the background disparity).
+SGBM_PARAMS = {
+    'block_size': 5,            # matching window at the matching resolution (odd, 1-11)
+    'min_disparity': 0,
+    'num_disparities': 96,      # FULL-resolution pixels, as for BM
+    'p1_factor': 8,             # P1 = p1_factor * block^2: penalty for +-1 px disparity changes
+    'p2_factor': 16,            # P2 = p2_factor * block^2: penalty for larger jumps (P2 > P1);
+                                # 32 over-smoothed weak texture into wrong disparities
+    'disp12_max_diff': 1,       # left-right consistency check: drops occluded/mismatched pixels
+    'uniqueness_ratio': 15,     # reject ambiguous matches (10 let wrong low-texture matches through)
+    'pre_filter_cap': 31,
+    'speckle_window_size': 100,
+    'speckle_range': 2,         # SGBM multiplies this by 16 internally (unlike StereoBM)
+}
+MATCHER_PARAMS = {'bm': BM_PARAMS, 'sgbm': SGBM_PARAMS}
+
+# Rows matched above/below the detection rows when cropping, so the matcher's window and SGBM's
+# vertical aggregation see the same context as on the full frame
+CROP_MARGIN = 32
+INVALID_DISPARITY = -16          # fill value for rows that were not matched (any value < 0 = invalid)
 
 # Folder holding the StereoVision calibration output (relative to the working directory)
 CALIB_FOLDER = 'calib_result'
@@ -62,8 +106,8 @@ PHOTO_WIDTH = 1280
 MID_POINT = 315
 
 # Region of interest scanned for obstacles (pixel coordinates in the left/rectified frame)
-# Left scan bound. StereoBM has no valid matches in the first (min+num-1) + block//2 columns
-# (= 95 + 11 = 106 with DEFAULT_PARAMS); pixels there are invalid (-16) so they never trigger.
+# Left scan bound. The matcher has no valid matches in roughly the first num_disparities columns
+# (~96 px at full resolution with either engine); pixels there are invalid (< 0), never trigger.
 DETECT_X_MIN = 90
 DETECT_X_MAX = 630
 DETECT_Y_MAX = 470
@@ -133,6 +177,12 @@ DEFAULT_DISTANCE_MODEL = DistanceModel.through((NEAR_CM, NEAR_RAW_ORIGINAL),
                                                (MID_CM, MID_RAW_ORIGINAL))
 
 
+@lru_cache(maxsize=None)
+def default_engine():
+    """Shared default DisparityEngine (matchers are reusable; build them once)."""
+    return DisparityEngine()
+
+
 def load_distance_model(calib_folder=CALIB_FOLDER):
     """Fitted DistanceModel from <calib_folder>/distance_model.json, or the built-in default."""
     path = Path(calib_folder) / DISTANCE_MODEL_FILE
@@ -145,13 +195,18 @@ def load_distance_model(calib_folder=CALIB_FOLDER):
     return model
 
 
-class DepthResult(NamedTuple):
+@dataclass
+class DepthResult:
     """Everything produced by the depth stage, so callers never have to recompute it."""
     left_frame: np.ndarray       # left BGR frame (unrectified), for display/overlays
     right_frame: np.ndarray      # right BGR frame (unrectified)
-    disparity_color: np.ndarray  # JET-coloured 8-bit disparity image for visualisation
-    disparity: np.ndarray        # raw int16 StereoBM disparity (value * 16), used for detection
-    max_disparity: int           # largest raw disparity the matcher can output with its params
+    disparity: np.ndarray        # full-res raw int16 disparity (pixels * 16, < 0 invalid)
+    max_disparity: int           # largest raw disparity the engine can output with its params
+
+    @cached_property
+    def disparity_color(self):
+        """JET-coloured disparity for display; built on first use only (saves ~2 ms/frame)."""
+        return colorize_disparity(self.disparity)
 
 
 def cm_to_disparity(distance_cm, downward=False, model=DEFAULT_DISTANCE_MODEL):
@@ -171,11 +226,11 @@ def disparity_to_cm(raw_disparity, model=DEFAULT_DISTANCE_MODEL):
 
 def init_stereo_bm(params=None):
     """
-    Initialize the StereoBM object with given parameters.
+    Initialize the StereoBM object with given parameters (num_disparities as given, unscaled).
 
-    `params` may be partial: missing keys fall back to DEFAULT_PARAMS.
+    `params` may be partial: missing keys fall back to BM_PARAMS.
     """
-    params = {**DEFAULT_PARAMS, **(params or {})}
+    params = {**BM_PARAMS, **(params or {})}
 
     # Validate up front: OpenCV only complains later, inside compute(), with a cryptic assertion
     if params['num_disparities'] <= 0 or params['num_disparities'] % 16:
@@ -199,21 +254,110 @@ def init_stereo_bm(params=None):
     return sbm
 
 
-def max_raw_disparity(sbm):
-    """Largest raw (x16) disparity this matcher can return: (min + num - 1) * 16."""
-    return (sbm.getMinDisparity() + sbm.getNumDisparities() - 1) * 16
+def init_stereo_sgbm(params=None):
+    """Initialize StereoSGBM (3-way mode: fast, multithreaded) from SGBM_PARAMS-style params."""
+    params = {**SGBM_PARAMS, **(params or {})}
+    if params['num_disparities'] <= 0 or params['num_disparities'] % 16:
+        raise ValueError("num_disparities must be a positive multiple of 16")
+    block = params['block_size']
+    if block < 1 or block % 2 == 0:
+        raise ValueError("block_size must be odd and >= 1")
+    return cv2.StereoSGBM_create(
+        minDisparity=params['min_disparity'],
+        numDisparities=params['num_disparities'],
+        blockSize=block,
+        P1=params['p1_factor'] * block * block,
+        P2=params['p2_factor'] * block * block,
+        disp12MaxDiff=params['disp12_max_diff'],
+        preFilterCap=params['pre_filter_cap'],
+        uniquenessRatio=params['uniqueness_ratio'],
+        speckleWindowSize=params['speckle_window_size'],
+        speckleRange=params['speckle_range'],
+        mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
+    )
+
+
+def max_raw_disparity(matcher):
+    """Largest raw (x16) disparity an OpenCV matcher can return: (min + num - 1) * 16."""
+    return (matcher.getMinDisparity() + matcher.getNumDisparities() - 1) * 16
+
+
+class DisparityEngine:
+    """
+    A stereo matcher plus the resolution it runs at.
+
+    compute() always returns FULL-resolution raw disparity (pixels x 16, int16), whatever the
+    matcher or scale, so everything downstream (detection, thresholds, DistanceModel) is shared.
+    At scale 0.5 the images are area-downsampled, matched, and the result is upsampled
+    (nearest) with values doubled (a 10 px shift at half size is 20 px at full size).
+    """
+
+    def __init__(self, matcher=DEFAULT_MATCHER, scale=DEFAULT_SCALE, params=None):
+        if matcher not in MATCHER_PARAMS:
+            raise ValueError(f"matcher must be one of {sorted(MATCHER_PARAMS)}")
+        if scale not in (1, 0.5):
+            raise ValueError("scale must be 1 or 0.5")
+        self.matcher, self.scale = matcher, float(scale)
+        self.factor = int(round(1 / self.scale))        # 1 or 2
+        self.params = {**MATCHER_PARAMS[matcher], **(params or {})}
+
+        # num_disparities is given in full-resolution pixels; the matcher sees the scaled range
+        scaled = {**self.params, 'num_disparities': self.params['num_disparities'] // self.factor}
+        init = init_stereo_bm if matcher == 'bm' else init_stereo_sgbm
+        self._matcher = init(scaled)
+        self.max_disparity = max_raw_disparity(self._matcher) * self.factor
+
+    def __repr__(self):
+        return f"DisparityEngine(matcher={self.matcher!r}, scale={self.scale})"
+
+    def compute(self, left_gray, right_gray):
+        """Rectified grayscale pair -> full-resolution raw disparity (int16, x16, < 0 invalid)."""
+        if self.factor == 1:
+            return self._matcher.compute(left_gray, right_gray)
+        height, width = left_gray.shape
+        small = [cv2.resize(img, (width // self.factor, height // self.factor),
+                            interpolation=cv2.INTER_AREA) for img in (left_gray, right_gray)]
+        disparity = self._matcher.compute(*small)
+        disparity = cv2.resize(disparity, (width, height), interpolation=cv2.INTER_NEAREST)
+        return disparity * np.int16(self.factor)
+
+
+class Rectifier:
+    """
+    Fast rectification from a StereoVision calibration folder.
+
+    Loads the exported undistortion/rectification maps directly (StereoVision itself is only
+    needed to *create* them), converts them once to fixed-point CV_16SC2 maps (faster remap,
+    less memory) and uses bilinear interpolation (StereoVision's own rectify uses nearest
+    neighbour, which adds up to 0.5 px of jitter to the matched edges). `rows` remaps only a
+    band of output rows.
+    """
+
+    def __init__(self, calib_folder=CALIB_FOLDER):
+        folder = Path(calib_folder)
+        self.maps = []
+        for side in ("left", "right"):
+            try:
+                map_x = np.load(folder / f"undistortion_map_{side}.npy")
+                map_y = np.load(folder / f"rectification_map_{side}.npy")
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"No stereo calibration in '{folder}' ({exc.filename} missing). "
+                    f"Run: python -m stereo_vision.calibrate calibrate <photos> --square <cm>"
+                ) from exc
+            self.maps.append(cv2.convertMaps(map_x, map_y, cv2.CV_16SC2))
+
+    def rectify(self, left_gray, right_gray, rows=None):
+        """Rectify a grayscale pair; rows=(start, stop) returns only that band of rows."""
+        start, stop = rows or (0, None)
+        return tuple(cv2.remap(img, fixed[start:stop], frac[start:stop], cv2.INTER_LINEAR)
+                     for img, (fixed, frac) in zip((left_gray, right_gray), self.maps))
 
 
 @lru_cache(maxsize=None)
-def load_calibration(calib_folder=CALIB_FOLDER):
-    """
-    Load (once per folder) the StereoVision calibration used for rectification.
-
-    Imported lazily so the pure-NumPy parts of this module (detection, analysis, tests)
-    work without the StereoVision package installed.
-    """
-    from stereovision.calibration import StereoCalibration
-    return StereoCalibration(input_folder=calib_folder)
+def load_rectifier(calib_folder=CALIB_FOLDER):
+    """Load (once per folder) the Rectifier; call load_rectifier.cache_clear() after recalibrating."""
+    return Rectifier(calib_folder)
 
 
 def split_stereo_image(pair_img):
@@ -226,47 +370,60 @@ def split_stereo_image(pair_img):
     return pair_img[:, :IMG_WIDTH], pair_img[:, IMG_WIDTH:PHOTO_WIDTH]
 
 
-def compute_stereo_depth_map(rectified_pair, sbm):
-    """Compute disparity map from stereo image pair."""
-    dm_left, dm_right = rectified_pair
-
-    disparity = sbm.compute(dm_left, dm_right)
-    # Stretch to 0-255 straight into uint8 (normalising into int16 then casting was redundant)
-    disparity_normalized = cv2.normalize(disparity, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-    disparity_color = cv2.applyColorMap(disparity_normalized, cv2.COLORMAP_JET)
-
-    return disparity_color, disparity_normalized, disparity
+def colorize_disparity(disparity):
+    """JET colour image of a raw disparity map (min-max stretched), for display only."""
+    normalized = cv2.normalize(disparity, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    return cv2.applyColorMap(normalized, cv2.COLORMAP_JET)
 
 
-def compute_depth(image_path, calib_folder=CALIB_FOLDER, sbm=None):
+def detection_rows(downward=False):
+    """(first, last+1) image rows scanned by the obstacle detector."""
+    return (Y_MIN_DOWNWARD if downward else Y_MIN_FORWARD), DETECT_Y_MAX
+
+
+def match_rows(rows, factor=1):
+    """Detection rows widened by CROP_MARGIN and aligned to the engine's downscale factor."""
+    start = max(0, rows[0] - CROP_MARGIN) // factor * factor
+    stop = min(IMG_HEIGHT, -(-(rows[1] + CROP_MARGIN) // factor) * factor)
+    return start, stop
+
+
+def compute_depth(image_path, calib_folder=CALIB_FOLDER, engine=None, rows=None):
     """Load a stereo photo, rectify it and compute its disparity map (one pass)."""
     pair_img = cv2.imread(str(image_path))
     if pair_img is None:
         raise ValueError(f"Failed to load image from {image_path}")
-    return compute_depth_from_frame(pair_img, load_calibration(calib_folder), sbm)
+    return compute_depth_from_frame(pair_img, load_rectifier(calib_folder), engine, rows)
 
 
-def compute_depth_from_frame(pair_img, calibration, sbm=None):
+def compute_depth_from_frame(pair_img, rectifier, engine=None, rows=None):
     """
     Rectify one side-by-side BGR frame and compute its disparity map.
 
     Shared by the image-file path (compute_depth) and the live camera loop (run_live), so both
-    use exactly the same processing.
+    use exactly the same processing. rows=(start, stop), e.g. detection_rows(), matches only
+    that band (+ CROP_MARGIN); the other rows of the returned map are INVALID_DISPARITY. Leave
+    it None when the full map is wanted (display, saving).
     """
     left_frame, right_frame = split_stereo_image(pair_img)
     left_gray = cv2.cvtColor(left_frame, cv2.COLOR_BGR2GRAY)
     right_gray = cv2.cvtColor(right_frame, cv2.COLOR_BGR2GRAY)
+    engine = engine or default_engine()
 
     start_time = time.time()
-    rectified_pair = calibration.rectify((left_gray, right_gray))
+    if rows is None:
+        disparity = engine.compute(*rectifier.rectify(left_gray, right_gray))
+    else:
+        start, stop = match_rows(rows, engine.factor)
+        disparity = np.full((IMG_HEIGHT, IMG_WIDTH), INVALID_DISPARITY, np.int16)
+        disparity[start:stop] = engine.compute(*rectifier.rectify(left_gray, right_gray, (start, stop)))
+    log.info("Rectification + stereo matching (%s%s): %.4f seconds", engine,
+             "" if rows is None else f", rows {rows[0]}-{rows[1]}", time.time() - start_time)
 
-    sbm = sbm or init_stereo_bm()
-    disparity_color, _, disparity = compute_stereo_depth_map(rectified_pair, sbm)
-    log.info("Rectification + stereo matching: %.4f seconds", time.time() - start_time)
-
-    return DepthResult(left_frame, right_frame, disparity_color, disparity, max_raw_disparity(sbm))
+    return DepthResult(left_frame, right_frame, disparity, engine.max_disparity)
 
 
+@lru_cache(maxsize=8)
 def detection_roi(shape, y_min, y_max=DETECT_Y_MAX):
     """
     Boolean mask of the pixels scanned for obstacles.
@@ -278,6 +435,7 @@ def detection_roi(shape, y_min, y_max=DETECT_Y_MAX):
     roi = np.zeros(shape[:2], dtype=bool)
     roi[y_min:y_max, DETECT_X_MIN:DETECT_X_MAX] = True
     roi[y_min:UPPER_ROWS_END, CENTER_GAP_X[0]:CENTER_GAP_X[1]] = False
+    roi.flags.writeable = False  # cached and shared between frames: must never be modified
     return roi
 
 
@@ -312,7 +470,7 @@ def create_block_map(disparity_map, distance_cm, downward=False, min_blob_area=M
         )
 
     distance_limit = cm_to_disparity(distance_cm, downward, model)
-    y_min = Y_MIN_DOWNWARD if downward else Y_MIN_FORWARD
+    y_min = detection_rows(downward)[0]
     log.info("Distance limit: %d", distance_limit)
 
     hits = detection_roi(disparity_map.shape, y_min) & (disparity_map >= distance_limit)
@@ -432,7 +590,7 @@ def describe_result(result, angle):
 
 
 def process_stereo_image(image_path, distance_cm, downward=False, calib_folder=CALIB_FOLDER,
-                         min_blob_area=MIN_BLOB_AREA):
+                         min_blob_area=MIN_BLOB_AREA, engine=None):
     """
     Process a stereo image to detect obstacles and determine navigation.
 
@@ -442,13 +600,15 @@ def process_stereo_image(image_path, distance_cm, downward=False, calib_folder=C
         downward: Whether to look downward (changes detection parameters)
         calib_folder: Folder with the StereoVision calibration results
         min_blob_area: Noise filter, minimum obstacle region size in pixels (0 = off)
+        engine: DisparityEngine (default: default_engine(), SGBM at half resolution)
 
     Returns:
         tuple: (result, angle) where result indicates navigation action
     """
     log.info("Processing with detection distance: %s cm", distance_cm)
 
-    depth = compute_depth(image_path, calib_folder)
+    # Only the detector's rows are needed here (nothing is displayed): match just that band
+    depth = compute_depth(image_path, calib_folder, engine, rows=detection_rows(downward))
     result, angle, _ = navigate(depth.disparity, distance_cm, downward, depth.max_disparity,
                                 min_blob_area, load_distance_model(calib_folder))
 
@@ -494,11 +654,61 @@ def open_stereo_camera(camera=0):
         raise RuntimeError(f"Could not open camera {camera}")
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, PHOTO_WIDTH)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, IMG_HEIGHT)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # keep the driver queue short (ignored by some backends)
     return cap
 
 
+FIRST_FRAME_TIMEOUT = 10.0   # s to wait for a camera's first frame (slow USB start-up)
+FRAME_TIMEOUT = 2.0          # s to wait for each later frame before giving up
+
+
+class LatestFrameReader:
+    """
+    Read a live camera in a background thread and hand out only the newest frame.
+
+    VideoCapture queues frames; when processing is slower than the camera, cap.read() returns
+    frames that are already old, so the robot reacts to the past. This thread keeps reading and
+    read() returns the most recent frame (each frame at most once, older ones are dropped).
+    Use it for live devices only: on a video file it would skip frames.
+    """
+
+    def __init__(self, cap):
+        self.cap = cap
+        self._cond = threading.Condition()
+        self._frame, self._ok, self._fresh = None, True, False
+        self.ended = False          # True once the camera stopped delivering (vs. a slow frame)
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="stereo-camera", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while self._running:
+            ok, frame = self.cap.read()
+            with self._cond:
+                self._ok, self._frame, self._fresh = ok, frame, True
+                self.ended = not ok
+                self._cond.notify()
+            if not ok:
+                break
+
+    def read(self, timeout=2.0):
+        """Newest unread (ok, frame); (False, None) if the camera stopped or timed out
+        (check `ended` to tell them apart)."""
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._fresh, timeout):
+                return False, None
+            self._fresh = False
+            return self._ok, self._frame
+
+    def release(self):
+        self._running = False
+        self._thread.join(timeout=1.0)
+        self.cap.release()
+
+
 def run_live(camera=0, distance_cm=30, downward=False, calib_folder=CALIB_FOLDER,
-             min_blob_area=MIN_BLOB_AREA, window=5, show=True, max_frames=None, on_decision=None):
+             min_blob_area=MIN_BLOB_AREA, window=5, show=True, max_frames=None, on_decision=None,
+             engine=None, low_latency=True):
     """
     Run obstacle detection continuously on a stereo camera.
 
@@ -509,25 +719,40 @@ def run_live(camera=0, distance_cm=30, downward=False, calib_folder=CALIB_FOLDER
         max_frames: stop after this many frames (None = until 'q' or the stream ends)
         on_decision: optional callback(result, angle) per frame with the SMOOTHED decision,
                      e.g. to drive the motors
+        engine: DisparityEngine (default: default_engine(), SGBM at half resolution)
+        low_latency: read the camera in a background thread and always process the newest
+                     frame (LatestFrameReader); turn off for video files so no frame is skipped
 
     Returns:
         The last smoothed (result, angle).
     """
-    calibration = load_calibration(calib_folder)   # loaded once, reused every frame
+    rectifier = load_rectifier(calib_folder)   # loaded once, reused every frame
     model = load_distance_model(calib_folder)
-    sbm = init_stereo_bm()
+    engine = engine or default_engine()
     smoother = DecisionSmoother(window)
     cap = open_stereo_camera(camera)
+    if low_latency:
+        cap = LatestFrameReader(cap)
+    # Without a preview only the detector's rows are needed: match just that band (faster)
+    rows = None if show else detection_rows(downward)
     frames = 0
     try:
         while max_frames is None or frames < max_frames:
-            ok, pair_img = cap.read()
+            if low_latency:
+                # Cameras can take several seconds to deliver the first frame after opening
+                ok, pair_img = cap.read(timeout=FIRST_FRAME_TIMEOUT if frames == 0 else FRAME_TIMEOUT)
+            else:
+                ok, pair_img = cap.read()
             if not ok:
-                log.info("Camera stream ended")
+                if low_latency and not cap.ended:
+                    log.warning("No camera frame within %.0f s - stopping",
+                                FIRST_FRAME_TIMEOUT if frames == 0 else FRAME_TIMEOUT)
+                else:
+                    log.info("Camera stream ended")
                 break
             frames += 1
 
-            depth = compute_depth_from_frame(pair_img, calibration, sbm)
+            depth = compute_depth_from_frame(pair_img, rectifier, engine, rows)
             raw = navigate(depth.disparity, distance_cm, downward, depth.max_disparity,
                            min_blob_area, model)[:2]
             result, angle = smoother.update(*raw)
@@ -565,17 +790,23 @@ if __name__ == "__main__":
     parser.add_argument("--min-blob", type=int, default=MIN_BLOB_AREA,
                         help="Noise filter: min obstacle region size in pixels (0 = off)")
     parser.add_argument("--quiet", action="store_true", help="Only print the final decision")
+    parser.add_argument("--matcher", choices=sorted(MATCHER_PARAMS), default=DEFAULT_MATCHER,
+                        help="Stereo matcher: sgbm (best quality) or bm (original StereoBM)")
+    parser.add_argument("--scale", type=float, choices=(1, 0.5), default=DEFAULT_SCALE,
+                        help="Matching resolution: 0.5 = half (fast, default) or 1 = full")
 
     args = parser.parse_args()
     if (args.image is None) == (args.camera is None):
         parser.error("give either an image path or --camera N")
     setup_logging(not args.quiet)
+    cli_engine = DisparityEngine(args.matcher, args.scale)
 
     if args.camera is not None:
         result, angle = run_live(args.camera, args.distance, args.downward, args.calib,
-                                 args.min_blob, args.smooth, show=not args.no_show)
+                                 args.min_blob, args.smooth, show=not args.no_show,
+                                 engine=cli_engine)
     else:
         result, angle = process_stereo_image(args.image, args.distance, args.downward,
-                                             args.calib, args.min_blob)
+                                             args.calib, args.min_blob, cli_engine)
     if args.quiet:
         print(describe_result(result, angle))

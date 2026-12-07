@@ -39,6 +39,11 @@ from stereo_vision.stereo_depth_map import (
     DISTANCE_MODEL_FILE,
     load_distance_model,
     run_live,
+    DisparityEngine,
+    LatestFrameReader,
+    Rectifier,
+    compute_depth_from_frame,
+    detection_rows,
 )
 from stereo_vision.stereo_depth_map import MID_CM, NEAR_CM
 from stereo_vision import stereo_depth_map as sdm
@@ -287,14 +292,153 @@ class TestLiveMode(unittest.TestCase):
         camera.isOpened.return_value = True
         camera.read.side_effect = [(True, frame)] * 3 + [(False, None)]
         identity = MagicMock()
-        identity.rectify.side_effect = lambda frames: frames
+        identity.rectify.side_effect = lambda left, right, rows=None: (
+            (left, right) if rows is None else (left[rows[0]:rows[1]], right[rows[0]:rows[1]]))
         decisions = []
-        with patch.object(sdm.cv2, "VideoCapture", return_value=camera),                 patch.object(sdm, "load_calibration", return_value=identity),                 patch.object(sdm, "load_distance_model", return_value=DEFAULT_DISTANCE_MODEL):
-            result = run_live(0, 30, show=False, window=3,
+        with patch.object(sdm.cv2, "VideoCapture", return_value=camera), \
+                patch.object(sdm, "load_rectifier", return_value=identity), \
+                patch.object(sdm, "load_distance_model", return_value=DEFAULT_DISTANCE_MODEL):
+            # low_latency=False: read every fake frame in order (the threaded reader may skip)
+            result = run_live(0, 30, show=False, window=3, low_latency=False,
                               on_decision=lambda *d: decisions.append(d))
         self.assertEqual(result, (RESULT_LEFT_TURN, 10))
         self.assertEqual(len(decisions), 3)
         camera.release.assert_called_once()
+
+    def test_run_live_waits_for_slow_first_frame(self):
+        """Low-latency live mode tolerates a camera whose first frame is slower than FRAME_TIMEOUT."""
+        import time as _time
+        left, right = synthetic_pair()
+        frame = cv2.cvtColor(np.hstack([left, right]), cv2.COLOR_GRAY2BGR)
+        reads = iter([(True, frame), (False, None)])
+
+        def slow_read():
+            _time.sleep(0.3 if not decisions else 0)   # slow start-up, then normal
+            return next(reads, (False, None))
+
+        camera = MagicMock()
+        camera.isOpened.return_value = True
+        camera.read.side_effect = slow_read
+        decisions = []
+        with patch.object(sdm.cv2, "VideoCapture", return_value=camera), \
+                patch.object(sdm, "load_rectifier", return_value=IdentityRectifier()), \
+                patch.object(sdm, "load_distance_model", return_value=DEFAULT_DISTANCE_MODEL), \
+                patch.object(sdm, "FRAME_TIMEOUT", 0.1), patch.object(sdm, "FIRST_FRAME_TIMEOUT", 3.0):
+            run_live(0, 30, show=False, window=1, on_decision=lambda *d: decisions.append(d))
+        self.assertEqual(decisions, [(RESULT_LEFT_TURN, 10)])
+
+    def test_latest_frame_reader_returns_newest_frame(self):
+        """The background reader drops queued frames and hands out the newest one once."""
+        import threading
+        delivered, stop = threading.Event(), threading.Event()
+        frames = iter(range(5))
+
+        def fake_read():
+            """5 frames immediately, then block like a camera waiting for its next exposure."""
+            for i in frames:
+                return True, np.full((2, 2), i, np.uint8)
+            delivered.set()
+            stop.wait(5)
+            return False, None
+
+        camera = MagicMock()
+        camera.read.side_effect = fake_read
+        reader = LatestFrameReader(camera)
+        self.assertTrue(delivered.wait(2))
+        ok, frame = reader.read(timeout=1)
+        self.assertTrue(ok)
+        self.assertEqual(int(frame[0, 0]), 4)       # frames 0-3 were dropped, newest returned
+        self.assertEqual(reader.read(timeout=0.05), (False, None))  # nothing fresh: no repeats
+        stop.set()
+        reader.release()
+        camera.release.assert_called_once()
+
+
+def synthetic_pair(near_px=80, far_px=20, seed=1):
+    """Grayscale rectified pair: background shifted far_px, an object right of centre near_px."""
+    rng = np.random.default_rng(seed)
+    left = cv2.GaussianBlur(rng.integers(0, 255, (IMG_HEIGHT, 640), np.uint8), (3, 3), 0)
+    right = np.roll(left, -far_px, axis=1)
+    right[150:470, 420:600] = np.roll(left, -near_px, axis=1)[150:470, 420:600]
+    return left, right
+
+
+class IdentityRectifier:
+    """Stand-in for an already-rectified camera (supports the rows band like Rectifier)."""
+    def rectify(self, left, right, rows=None):
+        start, stop = rows or (0, None)
+        return left[start:stop], right[start:stop]
+
+
+class TestEngineAndSpeedups(unittest.TestCase):
+    """DisparityEngine scaling, row cropping, fast rectifier, lazy colour map."""
+
+    def test_engine_returns_full_resolution_raw_disparity(self):
+        """Every engine reports full-res disparity in the same units (40 px shift -> raw 640)."""
+        left, right = synthetic_pair(near_px=40, far_px=40)
+        for matcher, scale in (('sgbm', 0.5), ('sgbm', 1), ('bm', 1), ('bm', 0.5)):
+            params = {'sad_window_size': 11} if (matcher, scale) == ('bm', 0.5) else None
+            engine = DisparityEngine(matcher, scale, params)
+            d = engine.compute(left, right)
+            self.assertEqual(d.shape, (IMG_HEIGHT, 640))
+            self.assertAlmostEqual(float(np.median(d[d > 0])), 640, delta=32, msg=engine)
+        self.assertEqual(DisparityEngine('sgbm', 0.5).max_disparity, 47 * 16 * 2)
+        self.assertEqual(DisparityEngine('bm', 1).max_disparity, 95 * 16)
+        with self.assertRaises(ValueError):
+            DisparityEngine('sgbm', 0.25)
+        with self.assertRaises(ValueError):
+            DisparityEngine('sgbm', 0.5, {'num_disparities': 80})  # 40 at half: not x16
+
+    def test_row_cropping_matches_full_frame_detection(self):
+        """
+        Matching only the detector rows gives the same decision.
+
+        StereoBM is purely local, so with CROP_MARGIN its obstacle pixels are bit-identical.
+        SGBM's top-down pass carries information from rows above the crop, so ~1% of edge
+        pixels differ (measured against ground truth: no accuracy loss), never the decision.
+        """
+        left, right = synthetic_pair()
+        pair = cv2.cvtColor(np.hstack([left, right]), cv2.COLOR_GRAY2BGR)
+        for engine in (DisparityEngine(), DisparityEngine('bm', 1)):
+            for downward, distance in ((False, 30), (True, 40)):
+                full = compute_depth_from_frame(pair, IdentityRectifier(), engine)
+                crop = compute_depth_from_frame(pair, IdentityRectifier(), engine,
+                                                rows=detection_rows(downward))
+                a = navigate(full.disparity, distance, downward)
+                b = navigate(crop.disparity, distance, downward)
+                self.assertEqual(a[:2], b[:2], msg=engine)
+                hits_full = set(zip(a[2][0].tolist(), a[2][1].tolist()))
+                hits_crop = set(zip(b[2][0].tolist(), b[2][1].tolist()))
+                if engine.matcher == 'bm':
+                    self.assertEqual(hits_crop, hits_full)
+                else:
+                    self.assertLess(len(hits_crop ^ hits_full), 0.02 * len(hits_full))
+
+    def test_rectifier_loads_maps_and_crops_rows(self):
+        """Identity maps reproduce the input; rows returns just that band; missing files explain."""
+        image = np.random.default_rng(0).integers(0, 255, (IMG_HEIGHT, 640), np.uint8)
+        xs, ys = np.meshgrid(np.arange(640, dtype=np.float32), np.arange(IMG_HEIGHT, dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmp:
+            for side in ("left", "right"):
+                np.save(Path(tmp) / f"undistortion_map_{side}.npy", xs)
+                np.save(Path(tmp) / f"rectification_map_{side}.npy", ys)
+            rect = Rectifier(tmp)
+            left, right = rect.rectify(image, image)
+            np.testing.assert_array_equal(left, image)
+            band, _ = rect.rectify(image, image, rows=(100, 200))
+            np.testing.assert_array_equal(band, image[100:200])
+            with self.assertRaises(FileNotFoundError) as ctx:
+                Rectifier(Path(tmp) / "missing")
+            self.assertIn("calibrate", str(ctx.exception))
+
+    def test_colour_map_is_lazy(self):
+        """disparity_color is only computed when accessed."""
+        left, right = synthetic_pair()
+        pair = cv2.cvtColor(np.hstack([left, right]), cv2.COLOR_GRAY2BGR)
+        depth = compute_depth_from_frame(pair, IdentityRectifier())
+        self.assertNotIn("disparity_color", vars(depth))
+        self.assertEqual(depth.disparity_color.shape, (IMG_HEIGHT, 640, 3))
+        self.assertIn("disparity_color", vars(depth))
 
 
 if __name__ == '__main__':

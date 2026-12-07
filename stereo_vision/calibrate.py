@@ -29,10 +29,13 @@ from .stereo_depth_map import (
     IMG_HEIGHT,
     IMG_WIDTH,
     MID_POINT,
+    DEFAULT_MATCHER,
+    DEFAULT_SCALE,
+    MATCHER_PARAMS,
+    DisparityEngine,
     DistanceModel,
     compute_depth_from_frame,
-    init_stereo_bm,
-    load_calibration,
+    load_rectifier,
     open_stereo_camera,
     setup_logging,
     split_stereo_image,
@@ -168,7 +171,7 @@ def calibrate_from_folder(image_folder, rows, columns, square_cm, output_folder=
 
     Path(output_folder).mkdir(parents=True, exist_ok=True)
     calibration.export(str(output_folder))
-    load_calibration.cache_clear()  # a running process must not keep the old calibration
+    load_rectifier.cache_clear()  # a running process must not keep the old calibration
 
     log.info("Calibrated from %d pairs (%d skipped): epipolar error %.3f px, baseline %.2f cm",
              len(used), len(skipped), error, baseline_cm)
@@ -183,10 +186,12 @@ def distance_from_filename(path):
     return float(match.group(1)) if match else None
 
 
-def measure_disparity(pair_img, calibration, sbm, roi=DEFAULT_FIT_ROI):
+def measure_disparity(pair_img, rectifier, engine, roi=DEFAULT_FIT_ROI):
     """Median raw disparity of the valid pixels inside roi=(x, y, w, h), or None if too sparse."""
     x, y, w, h = roi
-    patch = compute_depth_from_frame(pair_img, calibration, sbm).disparity[y:y + h, x:x + w]
+    # Match only the ROI's rows: same engine and crop logic as navigation, less work
+    depth = compute_depth_from_frame(pair_img, rectifier, engine, rows=(y, y + h))
+    patch = depth.disparity[y:y + h, x:x + w]
     valid = patch[patch > 0]
     if valid.size < MIN_VALID_FRACTION * patch.size:
         return None
@@ -215,10 +220,14 @@ def fit_distance_model(samples):
     return model, cms - predicted
 
 
-def fit_from_folder(sample_folder, calib_folder=CALIB_FOLDER, roi=DEFAULT_FIT_ROI):
-    """Measure every '<cm>...' photo in sample_folder, fit the model and save it to calib_folder."""
-    calibration = load_calibration(str(calib_folder))
-    sbm = init_stereo_bm()
+def fit_from_folder(sample_folder, calib_folder=CALIB_FOLDER, roi=DEFAULT_FIT_ROI, engine=None):
+    """
+    Measure every '<cm>...' photo in sample_folder, fit the model and save it to calib_folder.
+
+    Use the same engine (matcher + scale) you navigate with, so the fit matches what runs.
+    """
+    rectifier = load_rectifier(str(calib_folder))
+    engine = engine or DisparityEngine()
     samples = []
     for path in list_images(sample_folder):
         cm = distance_from_filename(path)
@@ -226,7 +235,7 @@ def fit_from_folder(sample_folder, calib_folder=CALIB_FOLDER, roi=DEFAULT_FIT_RO
         if cm is None or pair_img is None:
             log.warning("Skipped %s: name must start with the distance in cm", path.name)
             continue
-        disparity = measure_disparity(pair_img, calibration, sbm, roi)
+        disparity = measure_disparity(pair_img, rectifier, engine, roi)
         if disparity is None:
             log.warning("Skipped %s: too few valid disparity pixels in the ROI", path.name)
             continue
@@ -272,6 +281,10 @@ def main(argv=None):
     fit.add_argument("--calib", default=CALIB_FOLDER, help="Calibration folder (model saved here)")
     fit.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                      default=DEFAULT_FIT_ROI, help="Patch (left-frame pixels) covering the object")
+    fit.add_argument("--matcher", choices=sorted(MATCHER_PARAMS), default=DEFAULT_MATCHER,
+                     help="Same matcher you navigate with")
+    fit.add_argument("--scale", type=float, choices=(1, 0.5), default=DEFAULT_SCALE,
+                     help="Same matching resolution you navigate with")
 
     args = parser.parse_args(argv)
     setup_logging()
@@ -280,7 +293,7 @@ def main(argv=None):
     elif args.command == "calibrate":
         calibrate_from_folder(args.photos, args.rows, args.columns, args.square, args.calib)
     else:
-        fit_from_folder(args.photos, args.calib, tuple(args.roi))
+        fit_from_folder(args.photos, args.calib, tuple(args.roi), DisparityEngine(args.matcher, args.scale))
 
 
 if __name__ == "__main__":

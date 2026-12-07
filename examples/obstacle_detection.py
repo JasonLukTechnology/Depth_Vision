@@ -16,9 +16,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from stereo_vision.stereo_depth_map import (
     CALIB_FOLDER,
+    DEFAULT_MATCHER,
+    DEFAULT_SCALE,
+    MATCHER_PARAMS,
     MIN_BLOB_AREA,
+    DisparityEngine,
     compute_depth,
     describe_result,
+    load_distance_model,
     navigate,
     save_block_map,
     setup_logging,
@@ -27,16 +32,18 @@ from stereo_vision.stereo_depth_map import (
 
 def visualize_detection(image_path, distance_cm=30, downward=False,
                         calib_folder=CALIB_FOLDER, output_dir="output", show=True,
-                        min_blob_area=MIN_BLOB_AREA):
+                        min_blob_area=MIN_BLOB_AREA, engine=None):
     """Process a stereo image once and save/visualize every stage of the result."""
     # Depth stage runs exactly once; navigation reuses its disparity map
     # (previously the whole pipeline ran twice: here and again inside process_stereo_image)
     print("Rectifying and computing disparity map...")
-    depth = compute_depth(image_path, calib_folder)
+    # Full frame (rows=None): the whole disparity map is saved and shown, not just detector rows
+    depth = compute_depth(image_path, calib_folder, engine)
 
     print(f"Processing for navigation with distance: {distance_cm}cm...")
     result, angle, (block_x, block_y, _) = navigate(
-        depth.disparity, distance_cm, downward, depth.max_disparity, min_blob_area
+        depth.disparity, distance_cm, downward, depth.max_disparity, min_blob_area,
+        load_distance_model(calib_folder),  # fitted model if present (was always the default)
     )
     print(f"\nNavigation Result: {describe_result(result, angle)}\n")
 
@@ -76,10 +83,15 @@ if __name__ == "__main__":
     parser.add_argument("--no-show", action="store_true", help="Don't open image windows (headless)")
     parser.add_argument("--min-blob", type=int, default=MIN_BLOB_AREA,
                         help="Noise filter: min obstacle region size in pixels (0 = off)")
+    parser.add_argument("--matcher", choices=sorted(MATCHER_PARAMS), default=DEFAULT_MATCHER,
+                        help="Stereo matcher: sgbm (best quality) or bm (original StereoBM)")
+    parser.add_argument("--scale", type=float, choices=(1, 0.5), default=DEFAULT_SCALE,
+                        help="Matching resolution: 0.5 = half (fast, default) or 1 = full")
 
     args = parser.parse_args()
     setup_logging()  # show the library's progress lines (it logs instead of printing)
 
     visualize_detection(args.image, args.distance, args.downward,
                         args.calib, args.output, show=not args.no_show,
-                        min_blob_area=args.min_blob)
+                        min_blob_area=args.min_blob,
+                        engine=DisparityEngine(args.matcher, args.scale))
